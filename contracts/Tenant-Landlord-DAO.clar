@@ -9,6 +9,8 @@
 (define-constant err-lease-not-active (err u107))
 (define-constant err-voting-closed (err u108))
 (define-constant err-already-voted (err u109))
+(define-constant err-escrow-not-found (err u110))
+(define-constant err-escrow-already-released (err u111))
 
 (define-data-var next-property-id uint u1)
 (define-data-var next-proposal-id uint u1)
@@ -80,6 +82,22 @@
     }
 )
 
+(define-map rent-escrow
+    {
+        property-id: uint,
+        payment-month: uint,
+    }
+    {
+        amount: uint,
+        tenant: principal,
+        landlord: principal,
+        escrowed-at: uint,
+        release-at: uint,
+        is-released: bool,
+        dispute-raised: bool,
+    }
+)
+
 (define-public (register-property
         (rent-amount uint)
         (deposit-amount uint)
@@ -129,6 +147,40 @@
                 deposited-by: tx-sender,
                 deposited-at: current-block,
                 is-returned: false,
+            })
+            (ok true)
+        )
+    )
+)
+
+(define-public (pay-rent-to-escrow (property-id uint))
+    (let ((property (unwrap! (map-get? properties { property-id: property-id }) err-not-found)))
+        (asserts! (is-eq (some tx-sender) (get tenant property)) err-unauthorized)
+        (let (
+                (rent-amount (get rent-amount property))
+                (current-block burn-block-height)
+                (payment-month (/ current-block u144))
+                (release-at (+ current-block u144))
+            )
+            (asserts!
+                (is-none (map-get? rent-escrow {
+                    property-id: property-id,
+                    payment-month: payment-month,
+                }))
+                err-already-exists
+            )
+            (try! (stx-transfer? rent-amount tx-sender (as-contract tx-sender)))
+            (map-set rent-escrow {
+                property-id: property-id,
+                payment-month: payment-month,
+            } {
+                amount: rent-amount,
+                tenant: tx-sender,
+                landlord: (get landlord property),
+                escrowed-at: current-block,
+                release-at: release-at,
+                is-released: false,
+                dispute-raised: false,
             })
             (ok true)
         )
@@ -317,6 +369,124 @@
     )
 )
 
+(define-public (release-escrow
+        (property-id uint)
+        (payment-month uint)
+    )
+    (let (
+            (escrow (unwrap!
+                (map-get? rent-escrow {
+                    property-id: property-id,
+                    payment-month: payment-month,
+                })
+                err-escrow-not-found
+            ))
+            (current-block burn-block-height)
+        )
+        (asserts! (not (get is-released escrow)) err-escrow-already-released)
+        (asserts!
+            (or
+                (>= current-block (get release-at escrow))
+                (and
+                    (is-eq tx-sender (get tenant escrow))
+                    (is-eq tx-sender (get landlord escrow))
+                )
+            )
+            err-unauthorized
+        )
+        (try! (as-contract (stx-transfer? (get amount escrow) tx-sender (get landlord escrow))))
+        (map-set rent-escrow {
+            property-id: property-id,
+            payment-month: payment-month,
+        }
+            (merge escrow { is-released: true })
+        )
+        (map-set rental-payments {
+            property-id: property-id,
+            payment-month: payment-month,
+        } {
+            amount: (get amount escrow),
+            paid-at: current-block,
+            paid-by: (get tenant escrow),
+        })
+        (ok true)
+    )
+)
+
+(define-public (raise-escrow-dispute
+        (property-id uint)
+        (payment-month uint)
+    )
+    (let ((escrow (unwrap!
+            (map-get? rent-escrow {
+                property-id: property-id,
+                payment-month: payment-month,
+            })
+            err-escrow-not-found
+        )))
+        (asserts!
+            (or
+                (is-eq tx-sender (get tenant escrow))
+                (is-eq tx-sender (get landlord escrow))
+            )
+            err-unauthorized
+        )
+        (asserts! (not (get is-released escrow)) err-escrow-already-released)
+        (map-set rent-escrow {
+            property-id: property-id,
+            payment-month: payment-month,
+        }
+            (merge escrow { dispute-raised: true })
+        )
+        (ok true)
+    )
+)
+
+(define-public (resolve-escrow-dispute
+        (property-id uint)
+        (payment-month uint)
+        (release-to-landlord bool)
+    )
+    (let (
+            (escrow (unwrap!
+                (map-get? rent-escrow {
+                    property-id: property-id,
+                    payment-month: payment-month,
+                })
+                err-escrow-not-found
+            ))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (get dispute-raised escrow) err-unauthorized)
+        (asserts! (not (get is-released escrow)) err-escrow-already-released)
+        (let ((recipient (if release-to-landlord
+                (get landlord escrow)
+                (get tenant escrow)
+            )))
+            (try! (as-contract (stx-transfer? (get amount escrow) tx-sender recipient)))
+            (map-set rent-escrow {
+                property-id: property-id,
+                payment-month: payment-month,
+            }
+                (merge escrow { is-released: true })
+            )
+            (if release-to-landlord
+                (map-set rental-payments {
+                    property-id: property-id,
+                    payment-month: payment-month,
+                } {
+                    amount: (get amount escrow),
+                    paid-at: current-block,
+                    paid-by: (get tenant escrow),
+                })
+                true
+            )
+            (ok true)
+        )
+    )
+)
+
 (define-read-only (get-property (property-id uint))
     (map-get? properties { property-id: property-id })
 )
@@ -359,4 +529,14 @@
 
 (define-read-only (get-next-proposal-id)
     (var-get next-proposal-id)
+)
+
+(define-read-only (get-escrow
+        (property-id uint)
+        (payment-month uint)
+    )
+    (map-get? rent-escrow {
+        property-id: property-id,
+        payment-month: payment-month,
+    })
 )
