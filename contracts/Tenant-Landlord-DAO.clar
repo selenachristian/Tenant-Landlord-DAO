@@ -11,9 +11,13 @@
 (define-constant err-already-voted (err u109))
 (define-constant err-escrow-not-found (err u110))
 (define-constant err-escrow-already-released (err u111))
+(define-constant err-maintenance-not-found (err u112))
+(define-constant err-maintenance-already-completed (err u113))
+(define-constant err-invalid-priority (err u114))
 
 (define-data-var next-property-id uint u1)
 (define-data-var next-proposal-id uint u1)
+(define-data-var next-maintenance-id uint u1)
 
 (define-map properties
     { property-id: uint }
@@ -95,6 +99,24 @@
         release-at: uint,
         is-released: bool,
         dispute-raised: bool,
+    }
+)
+
+(define-map maintenance-requests
+    { maintenance-id: uint }
+    {
+        property-id: uint,
+        tenant: principal,
+        landlord: principal,
+        title: (string-ascii 128),
+        description: (string-ascii 512),
+        priority: uint,  ;; 1=low, 2=medium, 3=high, 4=urgent
+        created-at: uint,
+        status: uint,  ;; 1=pending, 2=in-progress, 3=completed, 4=rejected
+        estimated-cost: uint,
+        actual-cost: (optional uint),
+        completed-at: (optional uint),
+        contractor: (optional principal),
     }
 )
 
@@ -539,4 +561,152 @@
         property-id: property-id,
         payment-month: payment-month,
     })
+)
+
+;; Maintenance Request Functions
+(define-public (submit-maintenance-request
+        (property-id uint)
+        (title (string-ascii 128))
+        (description (string-ascii 512))
+        (priority uint)
+        (estimated-cost uint)
+    )
+    (let (
+            (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+            (maintenance-id (var-get next-maintenance-id))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-eq (some tx-sender) (get tenant property)) err-unauthorized)
+        (asserts! (and (>= priority u1) (<= priority u4)) err-invalid-priority)
+        (asserts! (> estimated-cost u0) err-invalid-amount)
+        (map-set maintenance-requests { maintenance-id: maintenance-id } {
+            property-id: property-id,
+            tenant: tx-sender,
+            landlord: (get landlord property),
+            title: title,
+            description: description,
+            priority: priority,
+            created-at: current-block,
+            status: u1,  ;; pending
+            estimated-cost: estimated-cost,
+            actual-cost: none,
+            completed-at: none,
+            contractor: none,
+        })
+        (var-set next-maintenance-id (+ maintenance-id u1))
+        (ok maintenance-id)
+    )
+)
+
+(define-public (update-maintenance-status
+        (maintenance-id uint)
+        (new-status uint)
+        (contractor (optional principal))
+    )
+    (let (
+            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+            (current-block burn-block-height)
+        )
+        (asserts! (is-eq tx-sender (get landlord request)) err-unauthorized)
+        (asserts! (and (>= new-status u1) (<= new-status u4)) err-invalid-priority)
+        (asserts! (not (is-eq (get status request) u3)) err-maintenance-already-completed)
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request {
+                status: new-status,
+                contractor: contractor,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (complete-maintenance-request
+        (maintenance-id uint)
+        (actual-cost uint)
+    )
+    (let (
+            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+            (current-block burn-block-height)
+        )
+        (asserts!
+            (or
+                (is-eq tx-sender (get landlord request))
+                (is-eq (some tx-sender) (get contractor request))
+            )
+            err-unauthorized
+        )
+        (asserts! (not (is-eq (get status request) u3)) err-maintenance-already-completed)
+        (asserts! (> actual-cost u0) err-invalid-amount)
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request {
+                status: u3,  ;; completed
+                actual-cost: (some actual-cost),
+                completed-at: (some current-block),
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (approve-maintenance-cost
+        (maintenance-id uint)
+        (approved-cost uint)
+    )
+    (let (
+            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+            (property (unwrap! (map-get? properties { property-id: (get property-id request) }) err-not-found))
+        )
+        (asserts! (is-eq tx-sender (get landlord request)) err-unauthorized)
+        (asserts! (is-eq (get status request) u3) err-maintenance-not-found)  ;; must be completed
+        (asserts! (> approved-cost u0) err-invalid-amount)
+        ;; In a real implementation, this would trigger payment to contractor
+        ;; For now, we just update the record
+        (map-set maintenance-requests { maintenance-id: maintenance-id }
+            (merge request {
+                actual-cost: (some approved-cost),
+            })
+        )
+        (ok true)
+    )
+)
+
+;; Maintenance Request Read-Only Functions
+(define-read-only (get-maintenance-request (maintenance-id uint))
+    (map-get? maintenance-requests { maintenance-id: maintenance-id })
+)
+
+(define-read-only (get-next-maintenance-id)
+    (var-get next-maintenance-id)
+)
+
+(define-read-only (get-maintenance-status-name (status uint))
+    (if (is-eq status u1)
+        "pending"
+        (if (is-eq status u2)
+            "in-progress"
+            (if (is-eq status u3)
+                "completed"
+                (if (is-eq status u4)
+                    "rejected"
+                    "unknown"
+                )
+            )
+        )
+    )
+)
+
+(define-read-only (get-priority-name (priority uint))
+    (if (is-eq priority u1)
+        "low"
+        (if (is-eq priority u2)
+            "medium"
+            (if (is-eq priority u3)
+                "high"
+                (if (is-eq priority u4)
+                    "urgent"
+                    "unknown"
+                )
+            )
+        )
+    )
 )
