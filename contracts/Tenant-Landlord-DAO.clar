@@ -110,9 +110,9 @@
         landlord: principal,
         title: (string-ascii 128),
         description: (string-ascii 512),
-        priority: uint,  ;; 1=low, 2=medium, 3=high, 4=urgent
+        priority: uint, ;; 1=low, 2=medium, 3=high, 4=urgent
         created-at: uint,
-        status: uint,  ;; 1=pending, 2=in-progress, 3=completed, 4=rejected
+        status: uint, ;; 1=pending, 2=in-progress, 3=completed, 4=rejected
         estimated-cost: uint,
         actual-cost: (optional uint),
         completed-at: (optional uint),
@@ -572,7 +572,9 @@
         (estimated-cost uint)
     )
     (let (
-            (property (unwrap! (map-get? properties { property-id: property-id }) err-not-found))
+            (property (unwrap! (map-get? properties { property-id: property-id })
+                err-not-found
+            ))
             (maintenance-id (var-get next-maintenance-id))
             (current-block burn-block-height)
         )
@@ -587,7 +589,7 @@
             description: description,
             priority: priority,
             created-at: current-block,
-            status: u1,  ;; pending
+            status: u1, ;; pending
             estimated-cost: estimated-cost,
             actual-cost: none,
             completed-at: none,
@@ -604,12 +606,19 @@
         (contractor (optional principal))
     )
     (let (
-            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+            (request (unwrap!
+                (map-get? maintenance-requests { maintenance-id: maintenance-id })
+                err-maintenance-not-found
+            ))
             (current-block burn-block-height)
         )
         (asserts! (is-eq tx-sender (get landlord request)) err-unauthorized)
-        (asserts! (and (>= new-status u1) (<= new-status u4)) err-invalid-priority)
-        (asserts! (not (is-eq (get status request) u3)) err-maintenance-already-completed)
+        (asserts! (and (>= new-status u1) (<= new-status u4))
+            err-invalid-priority
+        )
+        (asserts! (not (is-eq (get status request) u3))
+            err-maintenance-already-completed
+        )
         (map-set maintenance-requests { maintenance-id: maintenance-id }
             (merge request {
                 status: new-status,
@@ -625,7 +634,10 @@
         (actual-cost uint)
     )
     (let (
-            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
+            (request (unwrap!
+                (map-get? maintenance-requests { maintenance-id: maintenance-id })
+                err-maintenance-not-found
+            ))
             (current-block burn-block-height)
         )
         (asserts!
@@ -635,11 +647,13 @@
             )
             err-unauthorized
         )
-        (asserts! (not (is-eq (get status request) u3)) err-maintenance-already-completed)
+        (asserts! (not (is-eq (get status request) u3))
+            err-maintenance-already-completed
+        )
         (asserts! (> actual-cost u0) err-invalid-amount)
         (map-set maintenance-requests { maintenance-id: maintenance-id }
             (merge request {
-                status: u3,  ;; completed
+                status: u3, ;; completed
                 actual-cost: (some actual-cost),
                 completed-at: (some current-block),
             })
@@ -653,18 +667,23 @@
         (approved-cost uint)
     )
     (let (
-            (request (unwrap! (map-get? maintenance-requests { maintenance-id: maintenance-id }) err-maintenance-not-found))
-            (property (unwrap! (map-get? properties { property-id: (get property-id request) }) err-not-found))
+            (request (unwrap!
+                (map-get? maintenance-requests { maintenance-id: maintenance-id })
+                err-maintenance-not-found
+            ))
+            (property (unwrap!
+                (map-get? properties { property-id: (get property-id request) })
+                err-not-found
+            ))
         )
         (asserts! (is-eq tx-sender (get landlord request)) err-unauthorized)
-        (asserts! (is-eq (get status request) u3) err-maintenance-not-found)  ;; must be completed
+        (asserts! (is-eq (get status request) u3) err-maintenance-not-found)
+        ;; must be completed
         (asserts! (> approved-cost u0) err-invalid-amount)
         ;; In a real implementation, this would trigger payment to contractor
         ;; For now, we just update the record
         (map-set maintenance-requests { maintenance-id: maintenance-id }
-            (merge request {
-                actual-cost: (some approved-cost),
-            })
+            (merge request { actual-cost: (some approved-cost) })
         )
         (ok true)
     )
@@ -708,5 +727,20 @@
                 )
             )
         )
+    )
+)
+
+(define-public (leave-dao)
+    (let (
+            (member-record (unwrap! (map-get? dao-members { member: tx-sender }) (err u7001)))
+            (stake-amount (get stake member-record))
+            (caller tx-sender)
+        )
+        (asserts! (> stake-amount u0) (err u7002))
+        (try! (as-contract (stx-transfer? stake-amount tx-sender caller)))
+        (map-set dao-members { member: caller }
+            (merge member-record { stake: u0 })
+        )
+        (ok true)
     )
 )
